@@ -1,0 +1,272 @@
+// Tudo MVP schema
+// SQLite for instant local dev. To move to PostgreSQL:
+//   1) change provider to "postgresql"
+//   2) set DATABASE_URL to your Postgres connection string
+//   3) run `prisma migrate dev`
+//
+// State fields use portable strings (validated by Zod in the app layer) so the
+// schema can swap between SQLite and PostgreSQL without enum migration pain.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Household {
+  id        String   @id @default(cuid())
+  name      String
+  area      String
+  city      String   @default("Nairobi")
+  lat       Float
+  lng       Float
+  createdAt DateTime @default(now())
+
+  members           User[]
+  properties        Property[]
+  obligations       Obligation[]
+  rewardAccount     RewardAccount?
+  transactions      Transaction[]
+  rewardLots        RewardLot[]
+  rewardRedemptions RewardRedemption[]
+}
+
+model User {
+  id          String   @id @default(cuid())
+  name        String
+  email       String   @unique
+  phone       String   @unique
+  householdId String
+  createdAt   DateTime @default(now())
+
+  household         Household          @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  cardAccount       CardAccount?
+  transactions      Transaction[]
+  rewardLots        RewardLot[]
+  rewardRedemptions RewardRedemption[]
+
+  @@index([householdId])
+}
+
+model Property {
+  id                 String   @id @default(cuid())
+  householdId        String
+  name               String
+  unitLabel          String
+  address            String
+  area               String
+  landlordName       String
+  landlordPhone      String
+  monthlyRentMinor   Int
+  dueDay             Int
+  lat                Float
+  lng                Float
+  isPrimary          Boolean  @default(false)
+  createdAt          DateTime @default(now())
+
+  household   Household    @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  obligations Obligation[]
+
+  @@index([householdId])
+}
+
+model Obligation {
+  id             String    @id @default(cuid())
+  householdId    String
+  propertyId     String?
+  type           String // RENT | WATER | ELECTRICITY | INTERNET | SERVICE_CHARGE
+  providerName   String
+  periodLabel    String
+  amountDueMinor Int
+  dueDate        DateTime
+  status         String    @default("UPCOMING") // UPCOMING | OPEN | PAID
+  autopay        Boolean   @default(false)
+  paidAt         DateTime?
+  createdAt      DateTime  @default(now())
+
+  household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  property  Property? @relation(fields: [propertyId], references: [id], onDelete: SetNull)
+
+  @@index([householdId, status])
+  @@index([propertyId])
+}
+
+model Merchant {
+  id             String   @id @default(cuid())
+  name           String
+  slug           String   @unique
+  category       String // CAFE | DINING | GROCERY | PHARMACY | SALON | FITNESS | HOME
+  area           String
+  address        String
+  lat            Float
+  lng            Float
+  earnMultiplier Float    @default(2)
+  perk           String
+  description    String
+  tillCode       String   @unique
+  tillName       String
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  transactions Transaction[]
+}
+
+model NeighborhoodMetric {
+  id                 String   @id @default(cuid())
+  zone               String
+  label              String
+  value              String
+  detail             String
+  householdsIncluded Int
+  periodLabel        String
+  sortOrder          Int      @default(0)
+  updatedAt          DateTime @updatedAt
+}
+
+model RewardAccount {
+  id         String   @id @default(cuid())
+  householdId String  @unique
+  assetClass String   @default("TUDO_POINTS")
+  createdAt  DateTime @default(now())
+
+  household Household  @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  lots      RewardLot[]
+}
+
+// RewardLot is the lot-level source of truth for points.
+// States: PENDING -> SPENDABLE -> EXPIRED. Redeemed lots keep state SPENDABLE
+// with pointsRemaining = 0 and pointsUsed = pointsOriginal.
+model RewardLot {
+  id                  String    @id @default(cuid())
+  rewardAccountId     String
+  userId              String
+  householdId         String
+  sourceType          String // RENT_PAYMENT | KE_QR_PAYMENT | REFERRAL | WELCOME_BONUS | PROMO
+  sourceId            String?
+  sourceTransactionId String?
+  title               String
+  funder              String // TUDO | MERCHANT | PARTNER
+  pointsOriginal      Int
+  pointsRemaining     Int
+  pointsUsed          Int       @default(0)
+  state               String    @default("PENDING") // PENDING | SPENDABLE | EXPIRED
+  earnedAt            DateTime  @default(now())
+  maturesAt           DateTime
+  expiresAt           DateTime
+  expiredAt           DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  rewardAccount RewardAccount @relation(fields: [rewardAccountId], references: [id], onDelete: Cascade)
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  household     Household     @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@index([userId, state])
+  @@index([rewardAccountId, expiresAt])
+}
+
+model RewardRedemption {
+  id                  String    @id @default(cuid())
+  userId              String
+  householdId         String
+  points              Int
+  valueMinor          Int
+  remainingMinor      Int
+  status              String    @default("AVAILABLE") // AVAILABLE | APPLIED
+  allocations         String? // JSON summary of lot allocations
+  appliedTransactionId String?
+  appliedAt           DateTime?
+  createdAt           DateTime  @default(now())
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+}
+
+model LedgerAccount {
+  id          String   @id @default(cuid())
+  code        String   @unique
+  name        String
+  type        String // ASSET | LIABILITY | EQUITY | REVENUE | EXPENSE
+  description String
+  createdAt   DateTime @default(now())
+
+  entries LedgerEntry[]
+}
+
+// Transaction is the journal header and member-facing money event.
+// kind: OPENING_BALANCE | RENT_PAYMENT | UTILITY_PAYMENT | KE_QR_PAYMENT |
+//       REWARD_EARN | REWARD_REDEEM | REWARD_EXPIRE
+model Transaction {
+  id                 String   @id @default(cuid())
+  reference          String   @unique
+  idempotencyKey     String?  @unique
+  userId             String
+  householdId        String
+  merchantId         String?
+  obligationId       String?
+  kind               String
+  status             String   @default("COMPLETED") // PENDING | PROCESSING | COMPLETED | FAILED | REVERSED
+  rail               String // MPESA | BANK | TUDO_CARD | INTERNAL
+  amountMinor        Int // principal in KES cents
+  feeMinor           Int      @default(0)
+  creditAppliedMinor Int      @default(0)
+  totalMinor         Int // cash debit from member in KES cents (0 for internal reward journals)
+  pointsDelta        Int      @default(0)
+  description        String
+  metadata           String? // JSON string, kept as text for SQLite/Postgres portability
+  createdAt          DateTime @default(now())
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  merchant  Merchant? @relation(fields: [merchantId], references: [id], onDelete: SetNull)
+  entries   LedgerEntry[]
+
+  @@index([userId, createdAt])
+  @@index([householdId, createdAt])
+  @@index([merchantId])
+}
+
+model LedgerEntry {
+  id            String   @id @default(cuid())
+  transactionId String
+  accountId     String
+  direction     String // DEBIT | CREDIT
+  amountMinor   Int
+  memo          String?
+  createdAt     DateTime @default(now())
+
+  transaction Transaction   @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  account     LedgerAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([transactionId])
+  @@index([accountId])
+}
+
+model CardAccount {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  last4     String
+  brand     String   @default("Mastercard")
+  product   String   @default("Tudo Card")
+  expMonth  Int
+  expYear   Int
+  frozen    Boolean  @default(false)
+  status    String   @default("ACTIVE")
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model WaitlistEntry {
+  id        String   @id @default(cuid())
+  name      String
+  email     String   @unique
+  role      String // TENANT | LANDLORD | MERCHANT
+  area      String?
+  createdAt DateTime @default(now())
+}
